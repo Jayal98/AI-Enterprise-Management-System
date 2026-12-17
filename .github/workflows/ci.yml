@@ -1,0 +1,47 @@
+name: Build and smoke test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build --configuration Release
+      - name: API health and authentication smoke tests
+        env:
+          Jwt__Key: ci-only-demo-signing-key-not-a-real-secret
+          ConnectionStrings__Orders: Server=localhost;Database=unused;Integrated Security=true;TrustServerCertificate=true
+          Demo__ManagerPassword: ci-manager-demo
+          Demo__ViewerPassword: ci-viewer-demo
+        run: |
+          dotnet run --no-build --configuration Release --urls http://localhost:5000 > api.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://localhost:5000/health; then break; fi
+            sleep 1
+          done
+          curl -fsS http://localhost:5000/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5000/api/orders)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"viewer","password":"wrong"}' http://localhost:5000/api/login)" = 401
+          token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"viewer","password":"ci-viewer-demo"}' http://localhost:5000/api/login | jq -r .token)
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"customer":"demo","amount":15}' http://localhost:5000/api/orders)" = 403
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install
+      - run: npm run build
